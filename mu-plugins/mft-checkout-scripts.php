@@ -50,6 +50,7 @@ $mft_dequeue = function () {
     }
 };
 add_action('wp_enqueue_scripts', $mft_dequeue, 9999);
+add_action('wp_print_scripts', $mft_dequeue, 1);
 add_action('wp_print_footer_scripts', $mft_dequeue, 1);
 
 /**
@@ -57,8 +58,13 @@ add_action('wp_print_footer_scripts', $mft_dequeue, 1);
  * y el script de sitio conectado de Mailchimp (mcjs). Se quitan del HTML de la
  * página de pago. La CSP de abajo los bloquearía igual; quitarlos
  * evita errores en la consola y deja el inventario limpio.
+ *
+ * Va en `wp` y no en `template_redirect` porque la Plataforma MFT dibuja el
+ * checkout en template_redirect con prioridad 0 y termina ahí la petición.
+ * El filtro de salida también quita por su id (`<handle>-js`) los scripts de la
+ * lista de arriba, por si algún plugin los imprime sin pasar por la cola.
  */
-add_action('template_redirect', function () {
+add_action('wp', function () {
     if (!mft_is_card_page() || is_admin() || wp_doing_ajax()) {
         return;
     }
@@ -75,13 +81,17 @@ add_action('template_redirect', function () {
             '#<script\b[^>]*\bsrc=["\'](?:https?:)?//(?!' . $own . '[/"\'])[^"\']*["\'][^>]*>\s*</script>\s*#i',
             '',
             $html
-        );
+        ) ?? $html;
+
+        // Scripts de la lista de bloqueados, por su id, y sus variables (-js-extra/-before/-after).
+        $ids = implode('|', array_map(fn($h) => preg_quote($h, '#'), mft_card_page_blocked_handles()));
+        $html = preg_replace('#<script\b[^>]*\bid=["\'](?:' . $ids . ')-js(?:-extra|-before|-after)?["\'][^>]*>.*?</script>\s*#is', '', $html) ?? $html;
 
         // Scripts en línea que cargan código de terceros.
         $html = preg_replace_callback('#<script\b(?![^>]*\bsrc=)[^>]*>.*?</script>\s*#is', function ($m) {
             return preg_match('#WonderPush|chimpstatic\.com|adsbygoogle|googletagmanager\.com|stats\.wp\.com#i', $m[0])
                 ? '' : $m[0];
-        }, $html);
+        }, $html) ?? $html;
 
         return $html;
     });

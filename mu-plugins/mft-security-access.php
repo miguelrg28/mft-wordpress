@@ -1,7 +1,7 @@
 <?php
 /**
  * Plugin Name: MFT Seguridad de acceso
- * Description: Bloqueo por intentos fallidos, cierre de sesión por inactividad, reglas de contraseña y registro de actividad (PCI DSS 8.2.8, 8.3.4, 8.3.6, 8.3.7 y 10.2).
+ * Description: Bloqueo por intentos fallidos, cierre de sesión por inactividad, reglas de contraseña y registro de actividad (PCI DSS 8.3.4, 8.3.6, 8.3.7 y 10.2).
  *
  * Es un mu-plugin para que nadie pueda desactivarlo desde el admin.
  *
@@ -11,7 +11,7 @@
  * - Bloqueo (todas las cuentas): 10 intentos fallidos seguidos bloquean la cuenta 30
  *   minutos; restablecer la contraseña la desbloquea. 30 fallos desde una misma IP
  *   bloquean esa IP 30 minutos.
- * - Inactividad (equipo): la sesión se cierra tras 15 minutos sin actividad. El latido
+ * - Inactividad (equipo): la sesión se cierra tras 15 minutos sin actividad (PCI DSS 8.2.8). El latido
  *   automático del admin (heartbeat) no cuenta como actividad.
  * - Contraseñas (equipo): 12 caracteres o más, con letras y números, y distinta de las
  *   4 últimas.
@@ -26,7 +26,9 @@ defined('ABSPATH') || exit;
 const MFT_SEC_MAX_FAILS = 10;
 const MFT_SEC_IP_MAX_FAILS = 30;
 const MFT_SEC_LOCK_SECONDS = 1800;
-const MFT_SEC_IDLE_SECONDS = 900;
+function mft_sec_idle_limit($user) {
+    return in_array('administrator', (array) $user->roles, true) || (is_multisite() && is_super_admin($user->ID)) ? 900 : 900;
+}
 const MFT_SEC_PASSWORD_MIN = 12;
 const MFT_SEC_PASSWORD_HISTORY = 4; // la actual y las 3 anteriores
 // Roles de clientes y participantes: no son equipo.
@@ -226,7 +228,7 @@ add_action('init', function () {
     $now = time();
     $last = (int) ($session['mft_last_activity'] ?? 0);
 
-    if ($last > 0 && $now - $last > MFT_SEC_IDLE_SECONDS) {
+    if ($last > 0 && $now - $last >= mft_sec_idle_limit($user)) {
         mft_sec_log('sesion_expirada', ['usuario' => mft_sec_label($user), 'inactivo_min' => intdiv($now - $last, 60)]);
         $GLOBALS['mft_sec_idle_logout'] = true;
         wp_logout();
@@ -239,15 +241,105 @@ add_action('init', function () {
     }
 
     $is_heartbeat = wp_doing_ajax() && (($_REQUEST['action'] ?? '') === 'heartbeat');
-    if (!$is_heartbeat && $now - $last >= 60) {
+    if (!$is_heartbeat && !(wp_doing_ajax() && in_array(($_REQUEST['action'] ?? ''), ['mft_idle_check','mft_idle_keep'], true)) && $now - $last >= 60) {
         $session['mft_last_activity'] = $now;
         $manager->update($token, $session);
     }
 }, 1);
 
+function mft_idle_remaining() {
+    $user = wp_get_current_user();
+    $token = wp_get_session_token();
+    if (!$token || !mft_sec_is_staff($user)) return 0;
+    $session = WP_Session_Tokens::get_instance($user->ID)->get($token);
+    if (!$session) return 0;
+    return max(0, min($session['expiration'], ($session['mft_last_activity'] ?? time()) + mft_sec_idle_limit($user)) - time());
+}
+
+foreach (['mft_idle_check', 'mft_idle_keep'] as $mft_idle_action) {
+    add_action('wp_ajax_' . $mft_idle_action, function () {
+        check_ajax_referer('mft_idle', 'nonce');
+        if (current_action() === 'wp_ajax_mft_idle_keep' && mft_idle_remaining() > 0) {
+            $manager = WP_Session_Tokens::get_instance(get_current_user_id());
+            $token = wp_get_session_token();
+            $session = $manager->get($token);
+            if ($session) {
+                $session['mft_last_activity'] = time();
+                $manager->update($token, $session);
+            }
+        }
+        wp_send_json_success(mft_idle_remaining());
+    });
+}
+
+function mft_idle_notice() {
+    static $done = false;
+    if ($done || !is_user_logged_in() || !($left = mft_idle_remaining())) return;
+    $done = true;
+    $cfg = ['left'=>$left, 'url'=>admin_url('admin-ajax.php','relative'), 'nonce'=>wp_create_nonce('mft_idle')];
+    ?>
+<script>
+(function(c){
+ let timer,deadline,box,busy=false;
+ function schedule(seconds){
+   clearTimeout(timer);
+   deadline=Date.now()+seconds*1000;
+   if(seconds>120){
+     if(box) box.remove();
+     box=null;
+     timer=setTimeout(()=>sync(false),(seconds-120)*1000);
+   }else show();
+ }
+ function show(){
+   if(!box){
+     box=document.createElement('div');
+     box.setAttribute('role','alert');
+     box.style.cssText='position:fixed;bottom:20px;right:4%;z-index:2147483647;max-width:90vw;box-sizing:border-box;padding:18px;border-radius:12px;background:#14181f;color:white;font:16px/1.5 sans-serif;box-shadow:0 3px 20px #0004';
+     box.innerHTML='<div></div><button type="button" style="background:white;color:black;border:0;border-radius:6px;padding:10px;margin-top:10px;cursor:pointer">Mantener sesión activa</button>';
+     document.body.appendChild(box);
+     box.lastChild.onclick=()=>sync(true);
+   }
+   const n=Math.ceil((deadline-Date.now())/1000);
+   box.firstChild.textContent=n>0?'Tu sesión vence en '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0'):'Sesión vencida. Vuelve a iniciar sesión.';
+   box.lastChild.hidden=n<=0;
+   clearTimeout(timer);
+   timer=setTimeout(()=>n<=1?sync(false):show(),n<=0?10000:1000);
+ }
+ async function sync(keep){
+   if(busy)return;
+   busy=true;
+   try{
+     const r=await fetch(c.url,{method:'POST',credentials:'same-origin',body:new URLSearchParams({action:keep?'mft_idle_keep':'mft_idle_check',nonce:c.nonce})});
+     const j=await r.json();
+     if(j===0){schedule(0);clearTimeout(timer);return}
+     if(!j.success)throw Error();
+     schedule(j.data);
+   }catch(e){
+     show();box.firstChild.textContent='No se pudo verificar la sesión. Reintenta.';
+     clearTimeout(timer);timer=setTimeout(()=>sync(false),10000);
+   }finally{busy=false}
+ }
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync(false)});
+ schedule(c.left);
+})(<?php echo wp_json_encode($cfg); ?>);
+</script>
+<?php
+}
+add_action('wp_footer','mft_idle_notice');
+add_action('admin_footer','mft_idle_notice');
+add_action('template_redirect',function(){
+    if (($_GET['mft_ordenes'] ?? '') !== 'movil' || !is_user_logged_in() || !mft_sec_is_staff(wp_get_current_user())) return;
+    ob_start();
+    mft_idle_notice();
+    $notice=ob_get_clean();
+    ob_start(static function($page) use ($notice){
+        return str_replace('</body>', $notice.'</body>', $page);
+    });
+},-100);
+
 add_filter('login_message', function ($message) {
     if (isset($_GET['mft_idle'])) {
-        $message .= '<p class="message">Tu sesión se cerró tras 15 minutos de inactividad. Vuelve a entrar.</p>';
+        $message .= '<p class="message">Tu sesión se cerró por inactividad. Vuelve a entrar.</p>';
     }
     return $message;
 });

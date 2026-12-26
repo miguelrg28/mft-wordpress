@@ -1,15 +1,17 @@
 <?php
 /**
  * Plugin Name: MFT Scripts de la página de pago
- * Description: PCI DSS 6.4.3. En el checkout y en "pagar orden" (donde se escribe la tarjeta) solo corren scripts servidos desde www.masflowteam.net y el Meta Pixel.
+ * Description: PCI DSS 6.4.3. En el checkout y en "pagar orden" (donde se escribe la tarjeta) solo corren scripts servidos desde www.masflowteam.net y los scripts en línea que imprime el propio sitio.
  *
  * Qué hace, solo en esas páginas (la de orden recibida no cuenta):
  * 1. Quita los scripts que no hacen falta para pagar (publicidad, estadísticas,
- *    notificaciones, calendario). En el resto del sitio siguen igual. El Meta
- *    Pixel se queda por decisión del negocio (mide el inicio del pago).
- * 2. Envía una Content-Security-Policy que solo permite scripts propios y de
- *    connect.facebook.net (Meta Pixel): si un plugin o un atacante agrega un
- *    script de otro dominio, el navegador no lo ejecuta.
+ *    notificaciones, calendario, Meta Pixel). En el resto del sitio siguen igual.
+ * 2. Envía una Content-Security-Policy `script-src 'self' 'nonce-…'`:
+ *    - ningún script de otro dominio se ejecuta;
+ *    - los scripts en línea solo corren si llevan el nonce de esa petición. El
+ *      filtro de salida se lo pone a los que imprime el servidor; uno que se
+ *      inyecte después en el navegador (XSS, extensión, script comprometido) o
+ *      un atributo onclick="…" no lo tiene y el navegador lo bloquea.
  *    3D Secure no se afecta: el MethodForm va a un iframe y el challenge es un
  *    POST a otra página, y script-src no restringe ninguno de los dos.
  *
@@ -69,11 +71,17 @@ add_action('wp', function () {
         return;
     }
 
-    if (!headers_sent()) {
-        header("Content-Security-Policy: script-src 'self' 'unsafe-inline' https://connect.facebook.net; object-src 'none'; base-uri 'self'");
+    // Nonce nuevo en cada petición (la página de pago no se guarda en caché).
+    $nonce = rtrim(strtr(base64_encode(random_bytes(18)), '+/', '-_'), '=');
+    if (!defined('DONOTCACHEPAGE')) {
+        define('DONOTCACHEPAGE', true);
     }
 
-    ob_start(function (string $html): string {
+    if (!headers_sent()) {
+        header("Content-Security-Policy: script-src 'self' 'nonce-{$nonce}'; object-src 'none'; base-uri 'self'");
+    }
+
+    ob_start(function (string $html) use ($nonce): string {
         $own = preg_quote((string) wp_parse_url(home_url(), PHP_URL_HOST), '#');
 
         // <script src="..."> de otro dominio.
@@ -89,9 +97,12 @@ add_action('wp', function () {
 
         // Scripts en línea que cargan código de terceros.
         $html = preg_replace_callback('#<script\b(?![^>]*\bsrc=)[^>]*>.*?</script>\s*#is', function ($m) {
-            return preg_match('#WonderPush|chimpstatic\.com|adsbygoogle|googletagmanager\.com|stats\.wp\.com#i', $m[0])
+            return preg_match('#WonderPush|chimpstatic\.com|adsbygoogle|googletagmanager\.com|stats\.wp\.com|connect\.facebook\.net|fbevents\.js|\bfbq\(#i', $m[0])
                 ? '' : $m[0];
         }, $html) ?? $html;
+
+        // Nonce en cada <script> que imprimió el servidor (los que quedan tras la limpieza).
+        $html = preg_replace('#<script\b(?![^>]*\bnonce=)#i', '<script nonce="' . $nonce . '"', $html) ?? $html;
 
         return $html;
     });

@@ -39,7 +39,8 @@ add_action('wp_head', function () {
 
     // En la página donde se escribe la tarjeta no corre ningún script de terceros
     // (PCI DSS 6.4.3): el Pixel no se carga ahí. El inicio del pago se mide con
-    // InitiateCheckout al pulsar un enlace hacia el checkout desde el resto del sitio.
+    // InitiateCheckout al enviar el formulario de compra de un evento (la Plataforma
+    // MFT redirige de ahí al checkout) o al pulsar un enlace hacia el checkout.
     $card_page = function_exists('mft_is_card_page') && mft_is_card_page();
 
     if ($ids['pixel'] && !$card_page) {
@@ -48,7 +49,7 @@ add_action('wp_head', function () {
         echo '<noscript><img height="1" width="1" style="display:none" alt="" src="https://www.facebook.com/tr?id=' . esc_attr($ids['pixel']) . '&amp;ev=PageView&amp;noscript=1"></noscript>' . "\n";
         if (function_exists('wc_get_checkout_url')) {
             $checkout_path = esc_js((string) wp_parse_url(wc_get_checkout_url(), PHP_URL_PATH));
-            echo "<script>document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a||!window.fbq)return;try{var u=new URL(a.href,location.href);if(u.host===location.host&&u.pathname.indexOf('{$checkout_path}')===0&&u.pathname.indexOf('order-received')<0)fbq('track','InitiateCheckout');}catch(x){}},true);</script>\n";
+            echo "<script>document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a||!window.fbq)return;try{var u=new URL(a.href,location.href);if(u.host===location.host&&u.pathname.indexOf('{$checkout_path}')===0&&u.pathname.indexOf('order-received')<0)fbq('track','InitiateCheckout');}catch(x){}},true);document.addEventListener('submit',function(e){var f=e.target;if(window.fbq&&f&&f.querySelector&&f.querySelector('input[name=\"mftp_purchase_selection\"]'))fbq('track','InitiateCheckout');},true);</script>\n";
         }
     }
 }, 20);
